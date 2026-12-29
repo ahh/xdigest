@@ -99,3 +99,7 @@ it says `all set`. The scoring routine can't be checked that way; see step 5.
   tell you they like; edit it only when they ask, and never commit it to the repo. Also tell them each batch includes 1 "[not picked]" calibration
   sample (a random non-pick, labeled with why; 5 a day), and that `SAMPLES = 0` in
   `routine/pick.py` turns them off.
+- `XDIGEST_SCORER` in `~/.config/xdigest/env` selects between `claude` (default) and
+  `local` (an external executable at `~/.config/xdigest/scorer` or `XDIGEST_SCORER_CMD`;
+  see `LOCAL_SCORER.md`). Keep custom scorer scripts, ML virtualenvs, and model weights
+  outside this repository.

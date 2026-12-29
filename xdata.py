@@ -70,6 +70,40 @@ def _community_note(result: dict) -> str | None:
     return text or None
 
 
+def _article(result: dict) -> tuple[str, list[str], bool, bool]:
+    """Extract an X Article (title + full Draft.js body or timeline preview_text + cover image).
+    Returns (text, cover_images, is_article, preview_only)."""
+    art = (((result.get("article") or {}).get("article_results") or {}).get("result") or {})
+    if not isinstance(art, dict) or not art:
+        return "", [], False, False
+    title = html.unescape((art.get("title") or "").strip())
+    blocks = ((art.get("content_state") or {}).get("blocks") or [])
+    body_parts: list[str] = []
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        t = html.unescape((b.get("text") or "").strip())
+        if not t:
+            continue
+        btype = b.get("type") or ""
+        if btype == "unordered-list-item":
+            t = f"• {t}"
+        elif btype == "blockquote":
+            t = f"> {t}"
+        body_parts.append(t)
+    full_body = "\n\n".join(body_parts) or html.unescape((art.get("plain_text") or "").strip())
+    preview = html.unescape((art.get("preview_text") or "").strip())
+    preview_only = not bool(full_body)
+    body = full_body or preview
+    text = f"{title}\n\n{body}".strip() if (title and body) else (title or body)
+
+    imgs: list[str] = []
+    cover = ((art.get("cover_media") or {}).get("media_info") or {}).get("original_img_url")
+    if cover:
+        imgs.append(_small(cover))
+    return text, imgs, True, preview_only
+
+
 def _record(result: dict) -> dict | None:
     result = result.get("tweet", result)  # TweetWithVisibilityResults wrapper
     rid, legacy = result.get("rest_id"), result.get("legacy")
@@ -82,6 +116,17 @@ def _record(result: dict) -> dict | None:
         url = _pick_mp4(m.get("video_info"))
         if url:
             videos.append(url)
+    art_text, art_imgs, is_article, art_preview_only = _article(result)
+    for u in art_imgs:
+        if u not in images:
+            images.append(u)
+    base_text = _text(result, legacy)
+    if is_article and art_text:
+        # Drop bare x.com/i/article/... link if that was the entire tweet text.
+        cleaned = re.sub(r"https?://(?:x\.com|twitter\.com)/i/article/\S+", "", base_text).strip()
+        full_text = f"{cleaned}\n\n{art_text}".strip() if cleaned else art_text
+    else:
+        full_text = base_text
     quoted = ((result.get("quoted_status_result") or {}).get("result") or {})
     quoted = quoted.get("tweet", quoted)
     user = _user(result)
@@ -90,8 +135,10 @@ def _record(result: dict) -> dict | None:
         "user_id": legacy.get("user_id_str"),
         "author": user,
         "url": f"https://x.com/{user['handle'] or 'i'}/status/{rid}",
-        "text": _text(result, legacy),
-        "is_long": bool((result.get("note_tweet") or {}).get("note_tweet_results")),
+        "text": full_text,
+        "is_long": bool((result.get("note_tweet") or {}).get("note_tweet_results")) or is_article,
+        "is_article": is_article,
+        "article_preview_only": art_preview_only,
         "images": images,
         "videos": videos,
         "reply_to_id": legacy.get("in_reply_to_status_id_str"),

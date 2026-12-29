@@ -285,7 +285,9 @@ def fetch(max_posts: int = 60, max_following: int = 100, min_for_you: int = 15,
                         dump.write_text(raw)
                 xdata.collect(data, records)
             # Extras: if X's data format shifts, keep the run and skip them.
-            for step in (lambda: _enrich(posts, records), lambda: _expand_threads(ctx, posts, records, stats),
+            for step in (lambda: _enrich(posts, records),
+                         lambda: _expand_articles(ctx, posts, records, stats),
+                         lambda: _expand_threads(ctx, posts, records, stats),
                          lambda: _attach_reply_context(ctx, posts, records, stats)):
                 try:
                     step()
@@ -348,16 +350,26 @@ def _enrich(posts: dict[str, dict], records: dict[str, dict]) -> None:
         post["reply_to_id"] = rec.get("reply_to_id")
         post["reply_to_user_id"] = rec.get("reply_to_user_id")
         post["user_id"] = rec.get("user_id")
-        if rec.get("is_long") and rec.get("text"):
-            post["text"], post["truncated"] = rec["text"], False
+        if (rec.get("is_long") or not (post.get("text") or "").strip()) and rec.get("text"):
+            post["text"], post["truncated"] = rec["text"], bool(rec.get("article_preview_only"))
+        if rec.get("is_article"):
+            post["is_article"] = True
+            for u in rec.get("images") or []:
+                if u not in post.setdefault("images", []):
+                    post["images"].append(u)
         q = post.get("quote")
         if q:
             qrec = records.get(rec.get("quoted_id") or "") or {}
             q["id"] = qrec.get("id")
             q["videos"] = qrec.get("videos", [])
             q["author"].update({k: qrec["author"][k] for k in about if qrec.get("author")})
-            if qrec.get("is_long") and qrec.get("text"):
+            if (qrec.get("is_long") or not (q.get("text") or "").strip()) and qrec.get("text"):
                 q["text"] = qrec["text"]
+            if qrec.get("is_article"):
+                q["is_article"] = True
+                for u in qrec.get("images") or []:
+                    if u not in q.setdefault("images", []):
+                        q["images"].append(u)
 
 
 def _thread_records(ctx: BrowserContext, root_id: str) -> dict[str, dict]:
@@ -424,8 +436,34 @@ def _expand_threads(ctx: BrowserContext, posts: dict[str, dict], records: dict[s
         stats["threads"] += 1
 
 
+MAX_ARTICLE_LOOKUPS = 5  # extra page loads per run to fetch full bodies of X Articles
+
+
+def _expand_articles(ctx: BrowserContext, posts: dict[str, dict], records: dict[str, dict], stats: dict) -> None:
+    """Timeline API responses often carry only an X Article's title + preview_text; open
+    its post page to grab the full content_state body when available."""
+    stats["articles_expanded"] = 0
+    lookups = 0
+    for pid, post in posts.items():
+        rec = records.get(pid) or {}
+        if not rec.get("article_preview_only") or lookups >= MAX_ARTICLE_LOOKUPS:
+            continue
+        lookups += 1
+        time.sleep(random.uniform(3, 6))
+        detail = _thread_records(ctx, pid)
+        full = detail.get(pid)
+        if full and full.get("text") and not full.get("article_preview_only"):
+            post["text"] = full["text"]
+            post["truncated"] = False
+            for u in full.get("images") or []:
+                if u not in post.setdefault("images", []):
+                    post["images"].append(u)
+            records[pid] = full
+            stats["articles_expanded"] += 1
+
+
 MAX_REPLY_LOOKUPS = 10   # extra page loads per run to find what a reply was replying to
-REPLY_DEPTH = 2          # show at most this many posts above a reply
+REPLY_DEPTH = 20         # walk up to this many posts above a reply (stops at root or missing parent)
 
 
 def _brief(rec: dict) -> dict:
@@ -440,14 +478,16 @@ def _attach_reply_context(ctx: BrowserContext, posts: dict[str, dict], records: 
     stats["reply_context"] = stats["reply_lookups"] = 0
     for pid, post in posts.items():
         parent_id = post.get("reply_to_id")
-        if not parent_id or post.get("reply_to_user_id") == post.get("user_id"):
-            continue  # not a reply, or a self-reply (threads handle those)
-        if parent_id not in records and stats["reply_lookups"] < MAX_REPLY_LOOKUPS:
+        if not parent_id or post.get("thread"):
+            continue  # not a reply, or already expanded into a full thread
+        is_self_reply = post.get("reply_to_user_id") == post.get("user_id")
+        if parent_id not in records and not is_self_reply and stats["reply_lookups"] < MAX_REPLY_LOOKUPS:
             stats["reply_lookups"] += 1
             time.sleep(random.uniform(3, 6))
             records.update(_thread_records(ctx, pid))
-        chain, cur = [], parent_id
-        while cur and cur in records and len(chain) < REPLY_DEPTH:
+        chain, seen_ids, cur = [], {pid}, parent_id
+        while cur and cur in records and cur not in seen_ids and len(chain) < REPLY_DEPTH:
+            seen_ids.add(cur)
             chain.append(_brief(records[cur]))
             cur = records[cur].get("reply_to_id")
         if chain:

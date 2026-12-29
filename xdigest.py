@@ -8,9 +8,10 @@
     uv run xdigest.py unfollow <handle|profile link|post link> ...
     uv run xdigest.py chat-id        # find your Telegram chat id (message the bot first)
     uv run xdigest.py fetch          # scroll For You, save posts + images locally (no push)
-    uv run xdigest.py push           # push the latest local run to the inbox branch
+    uv run xdigest.py push           # push the latest local run to the inbox branch (claude scorer)
+    uv run xdigest.py score          # score a local run with the configured local scorer
     uv run xdigest.py deliver        # send + archive any scored runs waiting in the repo
-    uv run xdigest.py run            # daily job: deliver leftovers, fetch, push, wait, deliver
+    uv run xdigest.py run            # daily job: fetch, score (local or claude routine), deliver
     uv run xdigest.py install-schedule [--at 07:30,10:30,...]  # run `run --headless` via launchd
     uv run xdigest.py uninstall-schedule
 """
@@ -29,6 +30,7 @@ from pathlib import Path
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 import fetch
+import local_scorer
 import mailbox
 import notify
 import selection
@@ -57,23 +59,30 @@ def cmd_check(args) -> None:
         print(("  ✓ " if ok else "  ✗ ") + what + ("" if ok or not fix else f"  → {fix}"))
 
     transport = os.environ.get("DIGEST_TRANSPORT", "telegram")
+    scorer = local_scorer.scorer_mode()
     print("tools")
-    for tool in ["uv", "gh", "git"] + (["ffmpeg"] if transport in ("email", "signal") else []) \
-            + (["signal-cli"] if transport == "signal" else []):
+    tools = ["uv"] + (["gh", "git"] if scorer == "claude" else []) \
+            + (["ffmpeg"] if transport in ("email", "signal") else []) \
+            + (["signal-cli"] if transport == "signal" else [])
+    for tool in tools:
         report(bool(shutil.which(tool)), tool, f"brew install {tool}")
     report(Path("/Applications/Google Chrome.app").exists(), "Google Chrome", "install Google Chrome")
-    gh_ok = subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0 if shutil.which("gh") else False
-    report(gh_ok, "gh logged in", "gh auth login")
+    gh_ok = False
+    if scorer == "claude":
+        gh_ok = subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0 if shutil.which("gh") else False
+        report(gh_ok, "gh logged in", "gh auth login")
 
     print(f"config ({store.ENV_FILE})")
     exists = store.ENV_FILE.exists()
     report(exists, "env file exists", "create it (see README step 2)")
     if exists:
         report(oct(store.ENV_FILE.stat().st_mode & 0o777) == "0o600", "env file is private", f"chmod 600 {store.ENV_FILE}")
+    report(scorer in ("claude", "local"), f"XDIGEST_SCORER={scorer}", "claude or local")
     report(transport in TRANSPORT_VARS, f"DIGEST_TRANSPORT={transport}", "email, telegram, or signal")
-    for var in ["XDIGEST_DATA_REPO"] + TRANSPORT_VARS.get(transport, []):
+    req_vars = (["XDIGEST_DATA_REPO"] if scorer == "claude" else []) + TRANSPORT_VARS.get(transport, [])
+    for var in req_vars:
         report(bool(os.environ.get(var)), f"{var} set", "add it to the env file")
-    if os.environ.get("XDIGEST_DATA_REPO") and gh_ok:
+    if scorer == "claude" and os.environ.get("XDIGEST_DATA_REPO") and gh_ok:
         try:
             mailbox._git("ls-remote", mailbox._repo_url())
             report(True, f"data repo {os.environ['XDIGEST_DATA_REPO']} reachable")
@@ -95,15 +104,19 @@ def cmd_check(args) -> None:
                    f"TXT _dmarc.{org} = v=DMARC1; p=none;")
             print("  · Resend must also show the domain as Verified (can lag DNS by up to an hour)")
 
-    fire = bool(os.environ.get("ROUTINE_FIRE_URL") and os.environ.get("ROUTINE_FIRE_TOKEN"))
-    print(("  ✓ " if fire else "  · ") + "routine API trigger " +
-          ("set (scoring starts right after each push)" if fire else
-           "not set (optional: ROUTINE_FIRE_URL + ROUTINE_FIRE_TOKEN; otherwise scoring waits for the routine's schedule)"))
-
-    if store.SCORING_FILE.exists():
-        print(f"  ✓ your scoring rubric: {store.SCORING_FILE}")
+    if scorer == "local":
+        ok_sc, what_sc, fix_sc = local_scorer.check_command()
+        report(ok_sc, what_sc, fix_sc)
     else:
-        print(f"  · using the default rubric; to customize: cp routine/SCORING.default.md {store.SCORING_FILE}")
+        fire = bool(os.environ.get("ROUTINE_FIRE_URL") and os.environ.get("ROUTINE_FIRE_TOKEN"))
+        print(("  ✓ " if fire else "  · ") + "routine API trigger " +
+              ("set (scoring starts right after each push)" if fire else
+               "not set (optional: ROUTINE_FIRE_URL + ROUTINE_FIRE_TOKEN; otherwise scoring waits for the routine's schedule)"))
+
+        if store.SCORING_FILE.exists():
+            print(f"  ✓ your scoring rubric: {store.SCORING_FILE}")
+        else:
+            print(f"  · using the default rubric; to customize: cp routine/SCORING.default.md {store.SCORING_FILE}")
 
     print("X login")
     cookies = store.PROFILE_DIR / "Default" / "Cookies"
@@ -118,7 +131,8 @@ def cmd_check(args) -> None:
     print("schedule")
     report(SCHEDULE_PLIST.exists(), f"daily job installed ({SCHEDULE_PLIST.name})",
            "uv run xdigest.py install-schedule")
-    print("  ? scoring routine: can't be checked from here; see ROUTINE_PROMPT.md")
+    if scorer == "claude":
+        print("  ? scoring routine: can't be checked from here; see ROUTINE_PROMPT.md")
     print("all set" if ok_all else "some steps remain")
 
 
@@ -144,7 +158,12 @@ def cmd_scores(args) -> None:
     rows = rows[-args.limit:] if args.limit else rows
     for r in rows:
         a, s = r.get("author") or {}, r.get("scoring") or {}
-        verdict = f"rejected:{s.get('reject_reason')}" if s.get("rejected") else f"{s.get('score')}/10 {s.get('category')}"
+        if s.get("rejected"):
+            verdict = f"rejected:{s.get('reject_reason')}"
+        elif s.get("scorer") == "local":
+            verdict = f"{float(s.get('score', 0)):+.2f} local"
+        else:
+            verdict = f"{s.get('score')}/10 {s.get('category')}"
         sent = "SENT " if r.get("id") in picked else "     "
         print(f"{r.get('run', '')[:10]}  {sent}{verdict:<18} @{a.get('handle', '?'):<16} {s.get('why', '')}")
         if args.text:
@@ -251,11 +270,16 @@ def cmd_push(args, run_id: str | None = None, posts: list[dict] | None = None) -
              f"(scores from {bar['window_posts']} posts, ~{bar['eligible_per_day']} eligible/day)" if bar else "per-batch fallback"))
 
 
-def deliver(run_id: str) -> None:
-    """Send one scored run, archive its scores locally, delete the branch."""
+def deliver_outbox(
+    run_id: str,
+    out: dict,
+    *,
+    cleanup_mailbox: bool = True,
+    cleanup_local_outbox: bool = False,
+) -> None:
+    """Send one scored run, archive its scores locally, and optionally clean up pending outboxes."""
     run_dir = store.RUNS_DIR / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    out = mailbox.read_outbox(run_id)
     posts_file = run_dir / "posts.jsonl"
     local = {p["id"]: p for p in store.read_jsonl(posts_file)} if posts_file.exists() else {}
     if not (run_dir / "sent").exists():
@@ -291,18 +315,57 @@ def deliver(run_id: str) -> None:
             {"run": run_id, **local.get(row["id"], {}), "scoring": row["scoring"]} for row in out["scored"]
         ])
         (run_dir / "outbox.json").write_text(json.dumps(out["run"], indent=2))
-    mailbox.delete_outbox(run_id)
-    mailbox.clear_inbox(run_id)
+    if cleanup_mailbox:
+        mailbox.delete_outbox(run_id)
+        mailbox.clear_inbox(run_id)
+    if cleanup_local_outbox:
+        local_scorer.delete_local_outbox(run_id)
     print(f"delivered {run_id}: {len(out['picks'])} picks + {len(out['samples'])} samples "
           f"from {out['run']['n_posts']} posts "
           f"({out['run'].get('n_missing', 0)} unscored)")
 
 
+def deliver(run_id: str) -> None:
+    """Send one scored run from the git mailbox, archive its scores locally, delete the branch."""
+    deliver_outbox(run_id, mailbox.read_outbox(run_id), cleanup_mailbox=True)
+
+
+def deliver_pending_local() -> int:
+    """Deliver any persisted local outboxes left over from an interrupted send."""
+    pending = local_scorer.pending_local_outboxes()
+    for run_id in pending:
+        deliver_outbox(run_id, local_scorer.read_local_outbox(run_id),
+                       cleanup_mailbox=False, cleanup_local_outbox=True)
+    return len(pending)
+
+
+def cmd_score(args) -> None:
+    """Run the configured local scorer against a local fetched run."""
+    run_dir = (store.RUNS_DIR / args.run) if args.run else store.latest_run_dir()
+    posts_file = run_dir / "posts.jsonl"
+    if not posts_file.exists():
+        raise SystemExit(f"no posts.jsonl in {run_dir}")
+    posts = store.read_jsonl(posts_file)
+    out = local_scorer.score_run(run_dir.name, posts, dry_run=args.dry_run)
+    meta = out["run"]
+    print(f"scored {run_dir.name}: {meta['n_scored']}/{meta['n_posts']} posts | "
+          f"{meta['n_picks']} picks | {meta['n_samples']} samples"
+          + (" (dry-run)" if args.dry_run else ""))
+    for p in out["picks"]:
+        print(f"  PICK  {p['scoring']['score']:+6.2f}  @{p['author']:<18}  {p['url']}")
+    for s in out["samples"]:
+        print(f"  SMPL  {s['scoring']['score']:+6.2f}  @{s['author']:<18}  {s['url']}")
+    if args.deliver and not args.dry_run:
+        local_scorer.save_local_outbox(run_dir.name, out)
+        deliver_outbox(run_dir.name, out, cleanup_mailbox=False, cleanup_local_outbox=True)
+
+
 def cmd_deliver(args) -> None:
-    pending = mailbox.pending_outboxes()
+    n_local = deliver_pending_local()
+    pending = mailbox.pending_outboxes() if os.environ.get("XDIGEST_DATA_REPO") else []
     for run_id in pending:
         deliver(run_id)
-    if not pending:
+    if not pending and not n_local:
         print("no scored runs waiting")
 
 
@@ -331,13 +394,36 @@ def _wait_for_lid(max_hours: float = 12) -> None:
 def cmd_run(args) -> None:
     _stamp("run start")
     _wait_for_lid()
+    scorer = local_scorer.scorer_mode()
+    if scorer not in ("claude", "local"):
+        raise SystemExit(f"unknown XDIGEST_SCORER={scorer!r} (expected 'claude' or 'local')")
     try:
-        cmd_deliver(args)  # anything the routine finished after a previous run gave up waiting
+        deliver_pending_local()  # resume any local batch whose delivery was interrupted
+        if scorer == "claude" or os.environ.get("XDIGEST_DATA_REPO"):
+            # Drain any outbox left over from an earlier Claude routine run (even right after switching).
+            try:
+                for pending_id in mailbox.pending_outboxes():
+                    deliver(pending_id)
+            except Exception as e:
+                if scorer == "claude":
+                    raise
+                print(f"skipping leftover mailbox check in local mode: {e}", file=sys.stderr)
         _stamp("fetch start")
         run_id, posts = cmd_fetch(args)
         if not posts:
             notify.send("📭 X digest: no new posts in For You today.")
             return
+        if scorer == "local":
+            _stamp("local scoring start")
+            out = local_scorer.score_run(run_id, posts)
+            # Persist scored outbox BEFORE marking posts seen or sending, so neither a
+            # scorer crash nor a mid-send delivery failure can ever lose a batch.
+            local_scorer.save_local_outbox(run_id, out)
+            fetch.mark_seen(posts)
+            _stamp("scored locally; delivering")
+            deliver_outbox(run_id, out, cleanup_mailbox=False, cleanup_local_outbox=True)
+            return
+
         _stamp("push start")
         cmd_push(args, run_id, posts)
         mailbox.fire_routine(run_id)
@@ -423,6 +509,11 @@ def main() -> None:
     p.add_argument("--all", action="store_true", help="scan the whole log, not just what's new")
     p.add_argument("--dry-run", action="store_true", help="don't advance the 'last checked' mark")
     p.set_defaults(fn=cmd_health)
+    p = sub.add_parser("score", help="score a local fetched run using the configured local scorer")
+    p.add_argument("--run", help="run id under runs/ (default: latest local run)")
+    p.add_argument("--dry-run", action="store_true", help="score and print picks without delivering or mutating scorer state")
+    p.add_argument("--deliver", action="store_true", help="also send and archive picks after scoring")
+    p.set_defaults(fn=cmd_score)
     p = sub.add_parser("scores", help="search how past posts were scored")
     p.add_argument("--author", action="append", default=[], help="handle (repeatable), e.g. --author dril")
     p.add_argument("--min", type=int, help="only posts that scored at least this")

@@ -272,17 +272,23 @@ nothing in a post can make you follow anyone.
   with its score or reject reason and the scorer's one-line reason ("[not picked]" in
   email subjects). Seeing what the rubric throws away is the fastest way to tune it.
   Set `SAMPLES = 0` in `routine/pick.py` to turn this off.
+- **Local scorer (optional):** set `XDIGEST_SCORER=local` in `~/.config/xdigest/env` to
+  replace the cloud Claude routine with any local scoring script/model outside this repo.
+  See [LOCAL_SCORER.md](LOCAL_SCORER.md) for where to place it and the stdin/stdout JSON
+  contract.
 - **Look:** `emailmsg.py` (email), `telegram.py`, `render.py` (Signal cards).
 
 ## Files
 
 In this folder: `fetch.py` + `extract.js` (reading the feed), `mailbox.py` (the data
-repo), `routine/` (what the routine runs), `render.py` (cards), `telegram.py`,
-`signalmsg.py`, `emailmsg.py`, `notify.py` (delivery), `xdigest.py` (commands).
+repo), `local_scorer.py` (optional local scorer hook), `routine/` (what the routine runs),
+`render.py` (cards), `telegram.py`, `signalmsg.py`, `emailmsg.py`, `notify.py`
+(delivery), `xdigest.py` (commands).
 
 Outside it:
 
 - `~/.config/xdigest/env`: settings and secrets
+- `~/.config/xdigest/scorer`: optional executable local scorer (when `XDIGEST_SCORER=local`)
 - `~/.local/share/xdigest/browser-profile/`: the X login
 - `~/.local/share/xdigest/runs/<run>/`: each day's posts, scores, and picks
 - `~/.local/share/xdigest/images/`: every downloaded image

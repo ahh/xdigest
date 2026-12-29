@@ -10,6 +10,8 @@ DATA_DIR = Path.home() / ".local" / "share" / "xdigest"
 ENV_FILE = CONFIG_DIR / "env"
 # Your scoring rubric (private; falls back to routine/SCORING.default.md).
 SCORING_FILE = CONFIG_DIR / "SCORING.md"
+# Default executable path when XDIGEST_SCORER=local (overridable via XDIGEST_SCORER_CMD).
+LOCAL_SCORER = CONFIG_DIR / "scorer"
 PROFILE_DIR = DATA_DIR / "browser-profile"
 SEEN_FILE = DATA_DIR / "seen.json"
 RUNS_DIR = DATA_DIR / "runs"
@@ -90,3 +92,33 @@ def append_jsonl(path: Path, rows: list[dict]) -> None:
 def read_jsonl(path: Path) -> list[dict]:
     with open(path) as f:
         return [json.loads(line) for line in f if line.strip()]
+
+
+def _reply_brief(post: dict) -> dict:
+    return {k: post.get(k) for k in ("id", "url", "author", "text", "images", "videos", "image_files")}
+
+
+def hydrate_reply_context(posts: dict[str, dict], max_depth: int = 20) -> int:
+    """Fill in or extend post['reply_to'] (oldest first) using ancestors already present
+    in `posts` (e.g. self-replies skipped by MAX_THREADS, or chains cut off by older
+    REPLY_DEPTH=2). Mutates posts in place; returns number of posts enriched."""
+    enriched = 0
+    for pid, post in posts.items():
+        existing = list(post.get("reply_to") or [])
+        seen_ids = {pid} | {c.get("id") for c in existing if c.get("id")}
+        if existing:
+            top_id = existing[0].get("id")
+            top_full = posts.get(top_id) if top_id else None
+            cur = top_full.get("reply_to_id") if top_full else None
+        else:
+            cur = post.get("reply_to_id")
+        prefix: list[dict] = []
+        while cur and cur in posts and cur not in seen_ids and len(existing) + len(prefix) < max_depth:
+            seen_ids.add(cur)
+            parent = posts[cur]
+            prefix.append(_reply_brief(parent))
+            cur = parent.get("reply_to_id")
+        if prefix:
+            post["reply_to"] = list(reversed(prefix)) + existing
+            enriched += 1
+    return enriched

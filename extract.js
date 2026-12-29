@@ -48,6 +48,8 @@
     const texts = [...a.querySelectorAll('[data-testid="tweetText"]')];
     const mainText = texts.find(t => !(quoteBox && quoteBox.contains(t)));
     const quoteText = quoteBox ? texts.find(t => quoteBox.contains(t)) : null;
+    const articleBox = [...a.querySelectorAll('[data-testid="twitterArticleReadView"], [data-testid="twitter-article-title"]')]
+      .find(el => !(quoteBox && quoteBox.contains(el)));
 
     const card = a.querySelector('[data-testid="card.wrapper"]');
     const isAd =
@@ -59,7 +61,7 @@
       url: idMatch ? `https://x.com/${idMatch[1]}/status/${idMatch[2]}` : null,
       author: {...userOf(a.querySelector('[data-testid="User-Name"]')), avatar: avatarIn(a, quoteBox)},
       created_at: a.querySelector('time')?.getAttribute('datetime') || null,
-      text: mainText?.innerText || '',
+      text: mainText?.innerText || articleBox?.innerText || '',
       truncated: !!a.querySelector('[data-testid="tweet-text-show-more-link"]'),
       images: imagesIn(a, quoteBox),
       has_video: !!a.querySelector('[data-testid="videoPlayer"]'),

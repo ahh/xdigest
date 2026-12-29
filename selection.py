@@ -43,12 +43,13 @@ def _runs_per_day() -> int:
         return 5
 
 
-def threshold(now: datetime | None = None) -> dict | None:
+def threshold(now: datetime | None = None, scorer: str = "claude") -> dict | None:
     """{"score", "fraction", ...}, or None when there isn't enough history yet.
 
-    The score distribution comes from the last WINDOW_DAYS of scored posts; the volume
-    (eligible posts per day) from the most recent runs, so a change in batch size (e.g.
-    the Following tab getting busier) moves the bar right away instead of over days."""
+    The score distribution comes from the last WINDOW_DAYS of scored posts matching
+    `scorer` (so switching between pipelines with different score scales never mixes
+    them); the volume (eligible posts per day) from the most recent runs, so a change
+    in batch size (e.g. the Following tab getting busier) moves the bar right away."""
     if not store.SCORE_LOG.exists():
         return None
     now = now or datetime.now(timezone.utc)
@@ -59,8 +60,10 @@ def threshold(now: datetime | None = None) -> dict | None:
         t = _run_time(r.get("run"))
         if not t or t < start:
             continue
-        oldest = min(oldest or t, t)
         s = r.get("scoring") or {}
+        if s.get("scorer", "claude") != scorer:
+            continue
+        oldest = min(oldest or t, t)
         if not s.get("rejected") and not s.get("error"):
             scores.append(float(s.get("score", 0)))
             per_run[r["run"]] = per_run.get(r["run"], 0) + 1
@@ -74,6 +77,7 @@ def threshold(now: datetime | None = None) -> dict | None:
 
     # Walk down from the top: the bar is the score where the cumulative count crosses `want`.
     above = 0
+    floor = FLOOR if scorer == "claude" else None
     for s in sorted(set(scores), reverse=True):
         at = sum(1 for x in scores if x == s)
         if above + at >= want:
@@ -81,9 +85,9 @@ def threshold(now: datetime | None = None) -> dict | None:
             break
         above += at
     else:
-        bar = {"score": FLOOR, "fraction": 1.0}
-    if bar["score"] < FLOOR:
-        bar = {"score": FLOOR, "fraction": 1.0}
+        bar = {"score": floor if floor is not None else min(scores), "fraction": 1.0}
+    if floor is not None and bar["score"] < floor:
+        bar = {"score": floor, "fraction": 1.0}
     share_at_bar = (sum(1 for x in scores if x > bar["score"])
                     + bar["fraction"] * sum(1 for x in scores if x == bar["score"])) / len(scores)
     return {**bar, "window_posts": len(scores), "eligible_per_day": round(eligible_per_day),
